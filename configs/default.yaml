@@ -1,0 +1,24 @@
+data:
+  train_dir: data/train
+  val_dir: data/val
+  image_size: 128
+keypoints:
+  num_points: 8          # paper uses 4; Bridge scenes are more cluttered
+  motion_threshold_px: 6 # Theta in Eq.(1), scaled for 128px images
+  keyframe_min_step: 3   # m in Eq.(2)
+  keyframe_max_step: 12  # M in Eq.(2)
+anticipation:
+  arch: transformer      # gru | transformer | mlstm
+  dim: 256
+  layers: 6
+  heads: 8
+  dropout: 0.1
+  lr: 3.0e-4
+  batch_size: 32
+reward:
+  subgoal_threshold_px: 4
+  success_bonus: 1.0
+runtime:
+  device: cuda
+  amp: bf16
+  seed: 0

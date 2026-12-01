@@ -1,0 +1,35 @@
+# environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+
+# data (never commit episodes)
+data/*
+!data/.gitkeep
+!data/README.md
+*.npz
+*.tfrecord*
+raw/
+
+# training artifacts
+checkpoints/*
+!checkpoints/.gitkeep
+outputs/*
+!outputs/.gitkeep
+runs/
+wandb/
+lightning_logs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
