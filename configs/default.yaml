@@ -4,7 +4,7 @@ data:
   image_size: 128
 keypoints:
   num_points: 8          # paper uses 4; Bridge scenes are more cluttered
-  motion_threshold_px: 6 # Theta in Eq.(1), scaled for 128px images
+  motion_threshold_px: 12 # Theta in Eq.(1), scaled for 128px images
   keyframe_min_step: 3   # m in Eq.(2)
   keyframe_max_step: 12  # M in Eq.(2)
 anticipation:
