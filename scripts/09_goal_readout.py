@@ -4,6 +4,7 @@ Variants:
   p0_only    : start keypoints only (no image)
   first_only : start keypoints + first-frame tokens
   first+goal : start keypoints + first-frame tokens + last-frame (goal) tokens
+--pool N selects the feature resolution (4 = original 4x4 pooled grid, 8, 16 = full DINOv2 grid).
 Metrics (per-episode mean over the 8 keypoints, pixels on 128px images, val set):
   slot    : keypoint slot i predicted vs slot i true
   matched : order-invariant (Hungarian) matching between predicted and true keypoints
@@ -57,7 +58,7 @@ def matched_err(pred, true):
 def feats_for(variant, d):
     if variant == "p0_only":
         return None
-    return d.feats[:, :17] if variant == "first_only" else d.feats
+    return d.feats[:, :d.n_tok] if variant == "first_only" else d.feats
 
 
 def train_one(variant, seed, tr, trn_idx, dev_idx, va, epochs, device):
@@ -105,16 +106,19 @@ def main():
     ap.add_argument("--data", default="data")
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--pool", type=int, default=4, choices=[1, 2, 4, 8, 16])
+    ap.add_argument("--variants", nargs="+", default=["p0_only", "first_only", "first+goal"],
+                    choices=["p0_only", "first_only", "first+goal"])
     a = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tr = SubgoalData(a.data, "train", goal=True, device=device)
-    va = SubgoalData(a.data, "val", goal=True, device=device)
+    tr = SubgoalData(a.data, "train", goal=True, pool=a.pool, device=device)
+    va = SubgoalData(a.data, "val", goal=True, pool=a.pool, device=device)
     g = torch.Generator().manual_seed(123)
     perm = torch.randperm(tr.n, generator=g).to(device)
     n_dev = tr.n // 10
     dev_idx, trn_idx = perm[:n_dev], perm[n_dev:]
-    print(f"train {len(trn_idx)} | dev {n_dev} | val {va.n}")
+    print(f"train {len(trn_idx)} | dev {n_dev} | val {va.n} | pool {a.pool} ({tr.n_tok} tokens per frame)")
 
     ar = torch.arange(va.n, device=device)
     vP0, vPG = va.P[:, 0], va.P[ar, va.J]
@@ -127,7 +131,7 @@ def main():
         "mean offset": (slot_err(vP0 + mean_off, vPG).mean().item(), matched_err(vP0 + mean_off, vPG).mean().item(), None),
     }
     results = {}
-    for variant in ("p0_only", "first_only", "first+goal"):
+    for variant in a.variants:
         runs = []
         for s in a.seeds:
             slot, matched, ep = train_one(variant, s, tr, trn_idx, dev_idx, va, a.epochs, device)
@@ -135,7 +139,8 @@ def main():
             print(f"[{variant}] seed {s}: best dev epoch {ep:2d} | VAL slot {slot:.2f} px | matched {matched:.2f} px", flush=True)
         results[variant] = np.array(runs)
 
-    print(f"\n{'final-keypoint error on val (px)':28s} {'slot':>16s} {'matched (order-free)':>22s}")
+    print(f"\npool {a.pool}: final-keypoint error on val (px)")
+    print(f"{'':28s} {'slot':>16s} {'matched (order-free)':>22s}")
     for name, (s, m, _) in rows.items():
         print(f"{name:28s} {s:16.2f} {m:22.2f}")
     for name, r in results.items():

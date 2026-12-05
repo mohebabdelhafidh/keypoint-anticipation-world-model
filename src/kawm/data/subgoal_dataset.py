@@ -1,7 +1,8 @@
 """Loads subgoal sequences + DINOv2 features into memory (small enough for the GPU).
 
-goal=False: feats = first-frame tokens (N, 17, 384)
-goal=True : feats = first-frame tokens followed by last-frame (goal) tokens (N, 34, 384)
+goal=False: feats = first-frame tokens                     (N, 1+pool^2, 384)
+goal=True : feats = first-frame tokens + last-frame tokens (N, 2*(1+pool^2), 384)
+pool selects which feature folders are read (4 -> feats/feats_goal, otherwise feats_pN/feats_goal_pN).
 """
 import glob
 from pathlib import Path
@@ -13,12 +14,13 @@ SCALE = 64.0  # pixels -> [-1, 1] for 128px images: x_norm = px / 64 - 1
 
 
 class SubgoalData:
-    def __init__(self, root="data", split="train", jmin=2, jmax=11, k=8, goal=False, device="cpu"):
+    def __init__(self, root="data", split="train", jmin=2, jmax=11, k=8, goal=False, pool=4, device="cpu"):
+        sfx = "" if pool == 4 else f"_p{pool}"
         P, F, J, names = [], [], [], []
         for f in sorted(glob.glob(f"{root}/subgoals/{split}/ep_*.npz")):
             name = Path(f).stem
-            ff = Path(root) / "feats" / split / f"{name}.npy"
-            gf = Path(root) / "feats_goal" / split / f"{name}.npy"
+            ff = Path(root) / f"feats{sfx}" / split / f"{name}.npy"
+            gf = Path(root) / f"feats_goal{sfx}" / split / f"{name}.npy"
             if not ff.exists() or (goal and not gf.exists()):
                 continue
             sg = np.load(f)["subgoals"]  # (J+1, K, 2) pixels, row 0 = initial keypoints
@@ -34,7 +36,8 @@ class SubgoalData:
             J.append(n_goals)
             names.append(name)
         self.names = names
+        self.n_tok = 1 + pool * pool  # tokens per frame
         self.P = (torch.from_numpy(np.stack(P)).float() / SCALE - 1.0).to(device)  # (N, jmax+1, K, 2)
-        self.feats = torch.from_numpy(np.stack(F)).to(device)                       # (N, 17 or 34, 384)
+        self.feats = torch.from_numpy(np.stack(F)).to(device)
         self.J = torch.tensor(J, dtype=torch.long, device=device)                   # (N,)
         self.n = len(names)
