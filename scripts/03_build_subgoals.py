@@ -1,8 +1,9 @@
 """tracks -> keypoints (Eq.1) -> keyframes (Eq.2) -> subgoal dataset.
 
-Output: data/subgoals/<split>/ep_XXXXX.npz
-  point_idx (K,), keyframes (J+1,), kp_tracks (T,K,2), subgoals (J+1,K,2)   [pixels]
-Also writes overlay PNGs for the first --viz episodes to outputs/viz/.
+Output: data/<out>/<split>/ep_XXXXX.npz
+  point_idx (K,), keyframes (J+1,), kp_tracks (T,K,2), subgoals (J+1,K,2) [pixels], vis (J+1,K) bool
+  vis = tracker visibility (> 0.5) of each selected keypoint at each keyframe.
+Default output folder name: subgoals_k{K}_m{min_step}_M{max_step}. Overlay PNGs (--viz N) go to outputs/viz_<out>/.
 """
 import argparse, glob
 from pathlib import Path
@@ -38,34 +39,48 @@ def main():
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--data", default="data")
     ap.add_argument("--splits", nargs="+", default=["train", "val"])
-    ap.add_argument("--viz", type=int, default=8)
+    ap.add_argument("--viz", type=int, default=0)
+    ap.add_argument("--k", type=int, default=0, help="keypoints per episode (0 = from config)")
+    ap.add_argument("--min-step", type=int, default=0, help="m in Eq.2 (0 = from config)")
+    ap.add_argument("--max-step", type=int, default=0, help="M in Eq.2 (0 = from config)")
+    ap.add_argument("--out", default="", help="output folder name under data/ (default: auto)")
     a = ap.parse_args()
+
     cfg = yaml.safe_load(open(a.config))
     kc = cfg["keypoints"]
     size = cfg["data"]["image_size"]
-    viz_dir = Path("outputs/viz"); viz_dir.mkdir(parents=True, exist_ok=True)
+    K = a.k or kc["num_points"]
+    m = a.min_step or kc["keyframe_min_step"]
+    M = a.max_step or kc["keyframe_max_step"]
+    out_name = a.out or f"subgoals_k{K}_m{m}_M{M}"
+    print(f"K={K} min_step={m} max_step={M} -> {a.data}/{out_name}")
+    viz_dir = Path(f"outputs/viz_{out_name}")
+    if a.viz:
+        viz_dir.mkdir(parents=True, exist_ok=True)
 
     stats = {"eps": 0, "skipped": 0, "J": []}
     for split in a.splits:
         files = sorted(glob.glob(f"{a.data}/tracks/{split}/ep_*.npz"))
-        out_dir = Path(a.data) / "subgoals" / split
+        out_dir = Path(a.data) / out_name / split
         out_dir.mkdir(parents=True, exist_ok=True)
         for n, f in enumerate(tqdm(files, desc=split)):
             tr = np.load(f)
             tracks, vis = tr["tracks"], tr["vis"]
-            idx, _ = select_keypoints(tracks, vis, k=kc["num_points"], image_size=size,
+            idx, _ = select_keypoints(tracks, vis, k=K, image_size=size,
                                       theta_px=kc["motion_threshold_px"])
             if len(idx) < 2:
                 stats["skipped"] += 1
                 continue
             kp = tracks[:, idx]
-            keys = select_keyframes(kp, m=kc["keyframe_min_step"], M=kc["keyframe_max_step"])
+            keys = select_keyframes(kp, m=m, M=M)
             name = Path(f).name
+            vis_kf = vis[keys][:, idx] > 0.5                                  # (J+1, K)
             np.savez_compressed(out_dir / name, point_idx=idx, keyframes=keys,
-                                kp_tracks=kp.astype(np.float32), subgoals=kp[keys].astype(np.float32))
+                                kp_tracks=kp.astype(np.float32), subgoals=kp[keys].astype(np.float32),
+                                vis=vis_kf)
             stats["eps"] += 1
             stats["J"].append(len(keys) - 1)
-            if split == "train" and n < a.viz:
+            if a.viz and split == "train" and n < a.viz:
                 images = np.load(f.replace("/tracks/", "/"), allow_pickle=True)["images"]
                 cv2.imwrite(str(viz_dir / f"{Path(name).stem}.png"),
                             cv2.cvtColor(overlay(images, kp, keys), cv2.COLOR_RGB2BGR))
