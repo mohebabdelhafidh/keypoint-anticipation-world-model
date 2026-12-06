@@ -4,12 +4,13 @@
 --noise-px s   : Gaussian noise (std s pixels) added to the INPUT keypoints in training; targets stay clean
 --aux lam      : adds lam * MSE(goal head, true final keypoints); goal head reads only image tokens + P_0 (my own idea)
 --first-only   : image tokens of the FIRST frame only (paper-style input); default also uses last-frame tokens
+--save         : save each seed's best-dev model to checkpoints/<name>_seed<S>.pt (used by scripts/14_reward_check.py)
 Epoch choice: best DEV error (10% of train, same split seed as scripts 07/12). Val is used only for the final numbers.
 Errors: rollout mode on val, pixels on 128px images; 'all' = every keypoint, 'visible' = keypoints the tracker sees
 at the target subgoal. 'ensemble' = average of the seeds' predictions.
 Prints one line starting with SUMMARY per run (grep SUMMARY to collect).
 """
-import argparse, copy
+import argparse, copy, os
 
 import numpy as np
 import torch
@@ -63,7 +64,6 @@ def train_one(seed, trn, dv, va, a, device):
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs)
     w_tr = valid(trn).float()
     noise = a.noise_px / SCALE
-    ar_tr = torch.arange(trn.n, device=device)
     best = (float("inf"), 0, None)
     for ep in range(1, a.epochs + 1):
         model.train()
@@ -113,6 +113,7 @@ def main():
     ap.add_argument("--noise-px", type=float, default=0.0)
     ap.add_argument("--aux", type=float, default=0.0)
     ap.add_argument("--first-only", action="store_true")
+    ap.add_argument("--save", action="store_true")
     ap.add_argument("--name", default="")
     a = ap.parse_args()
     name = a.name or (f"dr{a.dropout}_wd{a.wd}_d{a.d}L{a.layers}_td{a.tok_drop}_nz{a.noise_px}_aux{a.aux}"
@@ -134,6 +135,12 @@ def main():
     runs, preds, goals = [], [], []
     for s in a.seeds:
         model, ep, sel = train_one(s, trn, dv, va, a, device)
+        if a.save:
+            os.makedirs("checkpoints", exist_ok=True)
+            cfg = dict(sg=a.sg, k=a.k, pool=a.pool, d=a.d, layers=a.layers, first_only=a.first_only,
+                       aux=a.aux, n_ctx=trn.feats.shape[1])
+            torch.save({"model": model.state_dict(), "cfg": cfg, "name": name, "seed": s},
+                       f"checkpoints/{name}_seed{s}.pt")
         p = val_rollout(model, va)
         a_e, v_e = episode_errors(p, va)
         runs.append((a_e.mean().item(), torch.nanmean(v_e).item()))
