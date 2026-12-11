@@ -1,14 +1,15 @@
-"""Regularization + auxiliary goal loss for the anticipation model (causal Transformer, 3 seeds).
+"""Regularization + auxiliary goal loss + instruction token for the anticipation model (causal Transformer, 3 seeds).
 
---tok-drop p   : each image token is zeroed with probability p during training (all present at eval)
+--tok-drop p   : each context token is zeroed with probability p during training (all present at eval)
 --noise-px s   : Gaussian noise (std s pixels) added to the INPUT keypoints in training; targets stay clean
---aux lam      : adds lam * MSE(goal head, true final keypoints); goal head reads only image tokens + P_0 (my own idea)
+--aux lam      : adds lam * MSE(goal head, true final keypoints); goal head reads only context tokens + P_0 (my own idea)
 --first-only   : image tokens of the FIRST frame only (paper-style input); default also uses last-frame tokens
+--text         : append one instruction-embedding token (run scripts/15_embed_instructions.py first)
 --save         : save each seed's best-dev model to checkpoints/<name>_seed<S>.pt (used by scripts/14_reward_check.py)
 Epoch choice: best DEV error (10% of train, same split seed as scripts 07/12). Val is used only for the final numbers.
 Errors: rollout mode on val, pixels on 128px images; 'all' = every keypoint, 'visible' = keypoints the tracker sees
 at the target subgoal. 'ensemble' = average of the seeds' predictions.
-Prints one line starting with SUMMARY per run (grep SUMMARY to collect).
+Prints one line starting with SUMMARY per run, and a SPLIT line (errors with / without instruction) if data/text exists.
 """
 import argparse, copy, os
 
@@ -23,7 +24,7 @@ S = 11
 
 class Sub:
     def __init__(self, d, idx):
-        self.P, self.J, self.vis, self.feats = d.P[idx], d.J[idx], d.vis[idx], d.feats[idx]
+        self.P, self.J, self.vis, self.feats, self.has_text = d.P[idx], d.J[idx], d.vis[idx], d.feats[idx], d.has_text[idx]
         self.n = len(idx)
 
 
@@ -113,38 +114,41 @@ def main():
     ap.add_argument("--noise-px", type=float, default=0.0)
     ap.add_argument("--aux", type=float, default=0.0)
     ap.add_argument("--first-only", action="store_true")
+    ap.add_argument("--text", action="store_true")
     ap.add_argument("--save", action="store_true")
     ap.add_argument("--name", default="")
     a = ap.parse_args()
     name = a.name or (f"dr{a.dropout}_wd{a.wd}_d{a.d}L{a.layers}_td{a.tok_drop}_nz{a.noise_px}_aux{a.aux}"
-                      + ("_first" if a.first_only else ""))
+                      + ("_first" if a.first_only else "") + ("_text" if a.text else ""))
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    kw = dict(k=a.k, goal=not a.first_only, pool=a.pool, sg_dir=a.sg, device=device)
+    kw = dict(k=a.k, goal=not a.first_only, pool=a.pool, sg_dir=a.sg, text=a.text, device=device)
     tr_all, va_all = SubgoalData(a.data, "train", **kw), SubgoalData(a.data, "val", **kw)
     g = torch.Generator().manual_seed(123)
     perm = torch.randperm(tr_all.n, generator=g).to(device)
     n_dev = tr_all.n // 10
     trn, dv = Sub(tr_all, perm[n_dev:]), Sub(tr_all, perm[:n_dev])
     va = Sub(va_all, torch.arange(va_all.n, device=device))
-    print(f"[{name}] image tokens {trn.feats.shape[1]} | train {trn.n} | dev {dv.n} | val {va.n}")
+    print(f"[{name}] context tokens {trn.feats.shape[1]} | train {trn.n} | dev {dv.n} | val {va.n} | "
+          f"val with instruction {int(va.has_text.sum())}")
 
     stay_a, stay_v = episode_errors(va.P[:, :1].expand(-1, S, -1, -1), va)
     s_all, s_vis = stay_a.mean().item(), torch.nanmean(stay_v).item()
 
-    runs, preds, goals = [], [], []
+    runs, preds, goals, per_ep = [], [], [], []
     for s in a.seeds:
         model, ep, sel = train_one(s, trn, dv, va, a, device)
         if a.save:
             os.makedirs("checkpoints", exist_ok=True)
             cfg = dict(sg=a.sg, k=a.k, pool=a.pool, d=a.d, layers=a.layers, first_only=a.first_only,
-                       aux=a.aux, n_ctx=trn.feats.shape[1])
+                       aux=a.aux, text=a.text, n_ctx=trn.feats.shape[1])
             torch.save({"model": model.state_dict(), "cfg": cfg, "name": name, "seed": s},
                        f"checkpoints/{name}_seed{s}.pt")
         p = val_rollout(model, va)
         a_e, v_e = episode_errors(p, va)
         runs.append((a_e.mean().item(), torch.nanmean(v_e).item()))
         preds.append(p)
+        per_ep.append(a_e)
         extra = ""
         if a.aux > 0:
             goals.append(goal_readout_error(model, va))
@@ -157,6 +161,11 @@ def main():
     goal_txt = f" | goal read-out {np.mean(goals):.2f}" if goals else ""
     print(f"SUMMARY {name:32s} | all {r[:, 0].mean():.2f} +/- {r[:, 0].std():.2f} | visible {r[:, 1].mean():.2f} +/- {r[:, 1].std():.2f}"
           f" | ensemble all {e_a.mean():.2f} visible {torch.nanmean(e_v):.2f} | stay {s_all:.2f}/{s_vis:.2f}{goal_txt}")
+    if va.has_text.any() and (~va.has_text).any():
+        m = torch.stack(per_ep).mean(0)
+        h = va.has_text
+        print(f"SPLIT   {name:32s} | with instruction ({int(h.sum())}): model {m[h].mean():.2f} stay {stay_a[h].mean():.2f}"
+              f" | without ({int((~h).sum())}): model {m[~h].mean():.2f} stay {stay_a[~h].mean():.2f}")
 
 
 if __name__ == "__main__":
