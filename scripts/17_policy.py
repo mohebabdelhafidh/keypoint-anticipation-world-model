@@ -5,13 +5,21 @@ Outputs: 6 continuous action dims (clipped at the train 0.5/99.5 percentiles, st
 BC  : MSE on the 6 dims + BCE on the gripper.
 IQL : twin Q, value net with expectile loss, advantage-weighted policy extraction, w = min(exp(beta * A), 100).
       Target Q heads reuse the online encoder (detached). Rewards are multiplied by --reward-scale.
+      By default the policy/value heads read DETACHED encoder features (the encoder is trained by the Q loss only).
 Train images get a random shift (+-4 px) unless --no-aug (a common pixel-RL trick, not from the paper).
 Evaluation is OFFLINE on val, at the LAST step (nothing is selected on val). No simulator -> no success rate.
+
+Ablation flags:
+  --no-target   : drop the target subgoal (and the difference) from the inputs; the 4 evaluation rows are then identical
+  --no-image    : drop the image (images are not even loaded)
+  --freeze-enc  : the CNN keeps its random initialization (no training)
+  --pi-grad     : IQL only, the policy loss also updates the encoder
+  --stage-feat  : add stage index and number of stages left (/10) to the inputs (a diagnostic, not in the paper)
 Target variants on val:
   true                : true subgoals, true stage schedule
   pred, demo stages   : predicted subgoals (anticipation ensemble), stage taken from the true-subgoal replay
   pred, own stages    : predicted subgoals, stage switching driven by the reward (theta from the dataset)
-  null                : another episode's true subgoals (control: does the policy use the target at all?)
+  null                : another episode's true subgoals (control: out-of-distribution target)
 Predicted variants use the TRUE number of subgoals per episode (the anticipation model has no stopping rule).
 Metrics: action MSE over the 6 standardized dims, gripper accuracy; baselines = predict the train mean / majority class.
 IQL extras: Spearman(V, reward-to-go) on val, share of val transitions where Q(recorded action) > Q(random action),
@@ -32,18 +40,21 @@ VARIANTS = ["true", "pred, demo stages", "pred, own stages", "null (other episod
 
 
 # ---------------------------------------------------------------- data
-def load_split(root, split, device):
+def load_split(root, split, device, load_images=True):
     d = np.load(f"{root}/offline/{split}.npz")
     names = [str(n) for n in d["names"]]
     ep, t = d["ep"], d["t"]
     E = len(names)
     starts = np.searchsorted(ep, np.arange(E))
     ends = np.searchsorted(ep, np.arange(E), side="right")
-    imgs = np.empty((len(ep), 128, 128, 3), np.uint8)
-    for e, name in enumerate(tqdm(names, desc=f"images {split}")):
-        with np.load(f"{root}/{split}/{name}.npz", allow_pickle=True) as z:
-            im = z["images"]
-        imgs[starts[e]:ends[e]] = im[t[starts[e]:ends[e]]]
+    if load_images:
+        imgs = np.empty((len(ep), 128, 128, 3), np.uint8)
+        for e, name in enumerate(tqdm(names, desc=f"images {split}")):
+            with np.load(f"{root}/{split}/{name}.npz", allow_pickle=True) as z:
+                im = z["images"]
+            imgs[starts[e]:ends[e]] = im[t[starts[e]:ends[e]]]
+    else:
+        imgs = np.zeros((len(ep), 1, 1, 3), np.uint8)   # placeholder, never used by the encoder
     out = dict(names=names, ep=ep, t=t, stage=d["stage"], reward=d["reward"].astype(np.float32),
                done=d["done"].astype(bool), action=d["action"].astype(np.float32), kp=d["kp"], kp_next=d["kp_next"],
                target=d["target"], ep_goals=d["ep_goals"], ep_J=d["ep_J"], theta=float(d["theta"]),
@@ -63,10 +74,20 @@ def prep_actions(a, st):
     return ((np.clip(a[:, :6], lo, hi) - mu) / sd).astype(np.float32), (a[:, 6] > 0.5).astype(np.float32)
 
 
-def vec(kp, tgt):
+def vec(kp, tgt, no_target=False, extra=None):
     k, g = kp / SCALE - 1.0, tgt / SCALE - 1.0
     n = len(k)
-    return np.concatenate([k.reshape(n, -1), g.reshape(n, -1), (g - k).reshape(n, -1)], 1).astype(np.float32)
+    parts = [k.reshape(n, -1)]
+    if not no_target:
+        parts += [g.reshape(n, -1), (g - k).reshape(n, -1)]
+    if extra is not None:
+        parts.append(extra)
+    return np.concatenate(parts, 1).astype(np.float32)
+
+
+def stage_extra(d, stage):
+    J = d["ep_J"][d["ep"]]
+    return (np.stack([stage, J - stage], 1) / 10.0).astype(np.float32)
 
 
 def prep_img(u8):
@@ -90,21 +111,25 @@ def mlp(i, o, h=256):
 
 
 class Encoder(nn.Module):
-    def __init__(self, vec_dim, feat=256):
+    def __init__(self, vec_dim, use_img=True, feat=256):
         super().__init__()
-        self.cnn = nn.Sequential(nn.Conv2d(3, 16, 8, 4), nn.ReLU(), nn.Conv2d(16, 32, 4, 2), nn.ReLU(),
-                                 nn.Conv2d(32, 64, 3, 1), nn.ReLU(), nn.Flatten())          # 128 -> 31 -> 14 -> 12
-        self.fc = nn.Sequential(nn.Linear(64 * 12 * 12, feat), nn.LayerNorm(feat), nn.Tanh())
-        self.out_dim = feat + vec_dim
+        self.use_img = use_img
+        if use_img:
+            self.cnn = nn.Sequential(nn.Conv2d(3, 16, 8, 4), nn.ReLU(), nn.Conv2d(16, 32, 4, 2), nn.ReLU(),
+                                     nn.Conv2d(32, 64, 3, 1), nn.ReLU(), nn.Flatten())      # 128 -> 31 -> 14 -> 12
+            self.fc = nn.Sequential(nn.Linear(64 * 12 * 12, feat), nn.LayerNorm(feat), nn.Tanh())
+        self.out_dim = (feat if use_img else 0) + vec_dim
 
     def forward(self, img, v):
+        if not self.use_img:
+            return v
         return torch.cat([self.fc(self.cnn(img)), v], 1)
 
 
 class Agent(nn.Module):
-    def __init__(self, vec_dim, iql):
+    def __init__(self, vec_dim, iql, use_img=True):
         super().__init__()
-        self.enc = Encoder(vec_dim)
+        self.enc = Encoder(vec_dim, use_img)
         z = self.enc.out_dim
         self.pi = mlp(z, 7)                                   # 6 means + 1 gripper logit
         self.iql = iql
@@ -190,16 +215,20 @@ def run_one(algo, seed, TR, VA, var_vecs, a, device):
     torch.manual_seed(seed)
     np.random.seed(seed)
     N = len(TR["vec"])
-    agent = Agent(TR["vec"].shape[1], algo == "iql").to(device)
+    agent = Agent(TR["vec"].shape[1], algo == "iql", not a.no_image).to(device)
+    if a.freeze_enc:
+        for p in agent.enc.parameters():
+            p.requires_grad_(False)
     params = [p for p in agent.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.steps)
+    aug = not a.no_aug and not a.no_image
     run, cnt, wrun = torch.zeros((), device=device), 0, torch.zeros((), device=device)
     for step in range(1, a.steps + 1):
         agent.train()
         idx = torch.randint(0, N, (a.batch,), device=device)
         img = prep_img(TR["img"][idx])
-        if not a.no_aug:
+        if aug:
             img = random_shift(img)
         z = agent.enc(img, TR["vec"][idx])
         a6, g, a7 = TR["A6"][idx], TR["G"][idx], TR["A7"][idx]
@@ -210,7 +239,7 @@ def run_one(algo, seed, TR, VA, var_vecs, a, device):
             nxt = (idx + 1).clamp(max=N - 1)
             with torch.no_grad():
                 imn = prep_img(TR["img"][nxt])
-                if not a.no_aug:
+                if aug:
                     imn = random_shift(imn)
                 zn = agent.enc(imn, TR["vec"][nxt])
                 tq = TR["R"][idx] + a.gamma * (1.0 - TR["DONE"][idx]) * agent.v(zn).squeeze(1)
@@ -223,7 +252,7 @@ def run_one(algo, seed, TR, VA, var_vecs, a, device):
             diff = qt - agent.v(zd).squeeze(1)
             loss_v = (torch.abs(a.expectile - (diff < 0).float()) * diff ** 2).mean()
             w = torch.exp(a.beta * diff.detach()).clamp(max=100.0)
-            o = agent.pi(zd)
+            o = agent.pi(z if a.pi_grad else zd)
             per = ((o[:, :6] - a6) ** 2).mean(1) + F.binary_cross_entropy_with_logits(o[:, 6], g, reduction="none")
             loss = loss_q + loss_v + (w * per).mean()
             wrun += w.mean().detach()
@@ -288,18 +317,26 @@ def main():
     ap.add_argument("--eval-every", type=int, default=2500)
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
     ap.add_argument("--no-aug", action="store_true")
+    ap.add_argument("--no-target", action="store_true")
+    ap.add_argument("--no-image", action="store_true")
+    ap.add_argument("--freeze-enc", action="store_true")
+    ap.add_argument("--pi-grad", action="store_true")
+    ap.add_argument("--stage-feat", action="store_true")
+    ap.add_argument("--name", default="")
     ap.add_argument("--save", action="store_true")
     a = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tr, va = load_split(a.data, "train", device), load_split(a.data, "val", device)
+    tr = load_split(a.data, "train", device, load_images=not a.no_image)
+    va = load_split(a.data, "val", device, load_images=not a.no_image)
     st = action_stats(tr["action"])
     A6t, Gt = prep_actions(tr["action"], st)
     A6v, Gv = prep_actions(va["action"], st)
     to = lambda x: torch.from_numpy(np.ascontiguousarray(x)).to(device)
+    ex = (lambda d, s: stage_extra(d, s)) if a.stage_feat else (lambda d, s: None)
 
-    TR = dict(img=tr["img"], vec=to(vec(tr["kp"], tr["target"])), A6=to(A6t), G=to(Gt),
-              A7=to(np.concatenate([A6t, Gt[:, None]], 1)), R=to(tr["reward"] * a.reward_scale),
+    TR = dict(img=tr["img"], vec=to(vec(tr["kp"], tr["target"], a.no_target, ex(tr, tr["stage"]))), A6=to(A6t),
+              G=to(Gt), A7=to(np.concatenate([A6t, Gt[:, None]], 1)), R=to(tr["reward"] * a.reward_scale),
               DONE=to(tr["done"].astype(np.float32)))
     VA = dict(img=va["img"], A6=to(A6v), G=to(Gv), A7=to(np.concatenate([A6v, Gv[:, None]], 1)),
               rtg=reward_to_go(va, a.gamma, a.reward_scale))
@@ -315,11 +352,15 @@ def main():
           "pred, demo stages": Gp[ep, stage],
           "pred, own stages": Gp[ep, stage_own],
           "null (other episode)": va["ep_goals"][e2, np.minimum(stage, va["ep_J"][e2] - 1)]}
-    var_vecs = {k: to(vec(va["kp"], v)) for k, v in tg.items()}
+    stg = {"true": stage, "pred, demo stages": stage, "pred, own stages": stage_own, "null (other episode)": stage}
+    var_vecs = {k: to(vec(va["kp"], v, a.no_target, ex(va, stg[k]))) for k, v in tg.items()}
 
     maj = float(Gt.mean() > 0.5)
     base_mse, base_acc = float((A6v ** 2).mean()), float((Gv == maj).mean())
-    print(f"\nval transitions {len(ep)} | train {len(TR['vec'])} | anticipation models averaged: {n_models}")
+    flags = " ".join(f for f in ["no-target", "no-image", "freeze-enc", "pi-grad", "stage-feat"]
+                     if getattr(a, f.replace("-", "_")))
+    print(f"\n[{a.name or 'run'}] flags: {flags or 'none'} | steps {a.steps} | seeds {a.seeds}")
+    print(f"val transitions {len(ep)} | train {len(TR['vec'])} | anticipation models averaged: {n_models}")
     print(f"predicted-subgoal error vs true subgoals (px, mean keypoint distance over transitions): "
           f"{np.linalg.norm(tg['pred, demo stages'] - tg['true'], axis=-1).mean():.1f}")
     print(f"share of transitions where the reward-driven stage equals the demo's stage: {np.mean(stage_own == stage) * 100:.1f}%")
@@ -332,6 +373,8 @@ def main():
 
     ms = lambda xs: f"{np.mean(xs):.3f}" + (f" +/- {np.std(xs):.3f}" if len(xs) > 1 else "")
     print(f"\n=== OFFLINE evaluation on val, last step (seeds {a.seeds}); MSE in standardized units ===")
+    if a.no_target:
+        print("(--no-target: the four rows below are identical by construction)")
     print(f"{'algo':5s} | {'stage targets':22s} | {'action MSE':>17s} | {'gripper acc':>17s}")
     for algo in algos:
         for k in VARIANTS:
@@ -349,8 +392,13 @@ def main():
         print(f"   advantage on train (mean / std):                        {ms([r['adv_mean'] for r in rs])} / {ms([r['adv_std'] for r in rs])}")
         print(f"   weights: effective-sample-size fraction / share clipped: {ms([r['w_ess'] for r in rs])} / {ms([r['w_clipped'] for r in rs])}")
     for algo in algos:
-        print(f"SUMMARY {algo} | " + " | ".join(f"{k}: mse {np.mean([r[k]['mse'] for r in results[algo]]):.3f} acc "
-                                               f"{np.mean([r[k]['acc'] for r in results[algo]]):.3f}" for k in VARIANTS))
+        line = " | ".join(f"{k}: mse {np.mean([r[k]['mse'] for r in results[algo]]):.3f} acc "
+                          f"{np.mean([r[k]['acc'] for r in results[algo]]):.3f}" for k in VARIANTS[:1] + VARIANTS[1:3])
+        if algo == "iql":
+            line += (f" | V-rho {np.mean([r['v_spearman'] for r in results[algo]]):.3f}"
+                     f" Q-rank {np.mean([r['q_rank'] for r in results[algo]]):.3f}")
+        sd = np.std([r["true"]["mse"] for r in results[algo]]) if len(a.seeds) > 1 else float("nan")
+        print(f"SUMMARY {a.name or 'run':14s} {algo} | true-mse seed-std {sd:.3f} | {line}")
 
 
 if __name__ == "__main__":
